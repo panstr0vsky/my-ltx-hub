@@ -1397,9 +1397,14 @@
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ url: links.join('\n'), actress: actress })
     }, 120000).then(function (res) {
-      if (res.ok) return { ok: true, msg: res.data.msg || ('已提交到 ' + (res.data.path || ('女优/' + actress))) };
+      if (res.ok) {
+        var sm = res.data.msg || ('已提交到 ' + (res.data.path || ('女优/' + actress)));
+        return { ok: true, msg: sm, existed: /任务已存在/.test(sm) };
+      }
       var d = res.data || {};
-      return { ok: false, msg: res.msg || d.error || d.msg || ('HTTP ' + res.status) };
+      var em = res.msg || d.error || d.msg || ('HTTP ' + res.status);
+      if (/任务已存在/.test(em)) return { ok: true, existed: true, msg: '任务已存在' };
+      return { ok: false, msg: em };
     });
   }
   function doAddItem(it, link, btn) {

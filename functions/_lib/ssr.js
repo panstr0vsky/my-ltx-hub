@@ -169,7 +169,8 @@ function head(opts) {
 <style>${CRITICAL_CSS}</style>
 ${THEME_SCRIPT}
   <script type="module" crossorigin src="/assets/index-CsqDEksL.js"></script>
-  <link rel="modulepreload" crossorigin href="/assets/core-58d55b85.js">
+  <script src="/assets/backtop-eb2f3969.js" defer></script>
+  <link rel="modulepreload" crossorigin href="/assets/core-eab2e241.js">
   <link rel="stylesheet" crossorigin href="/assets/core-DQBHx4KA.css">
   <link rel="stylesheet" crossorigin href="/assets/index-BwrzRhJJ.css">
 <style id="ltx-ssr-css">${ssrCss}</style>
