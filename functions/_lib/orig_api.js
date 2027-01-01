@@ -113,6 +113,53 @@ function str(v, max) {
   return String(v == null ? '' : v).trim().slice(0, max || 2000);
 }
 
+// ---------- admin role (bootstrap via env ADMIN_EMAILS, comma separated) ----------
+// Accounts whose email is listed in ADMIN_EMAILS are promoted to admin on
+// register / login / any authenticated request and the flag is persisted on
+// the user record (user.admin === true). No default or seeded admin exists.
+function adminEmailList(env) {
+  const raw = env && (env.ADMIN_EMAILS || env.ADMIN_EMAIL) ? String(env.ADMIN_EMAILS || env.ADMIN_EMAIL) : '';
+  const out = new Set();
+  for (const part of raw.split(/[\s,;]+/)) {
+    const e = part.trim().toLowerCase();
+    if (e) out.add(e);
+  }
+  return out;
+}
+
+function isAdminUser(env, user) {
+  if (!user || typeof user !== 'object') return false;
+  if (user.admin === true) return true;
+  const email = String(user.email || '').trim().toLowerCase();
+  return !!email && adminEmailList(env).has(email);
+}
+
+async function syncAdminFlag(env, user) {
+  if (!user || typeof user !== 'object') return false;
+  const admin = isAdminUser(env, user);
+  if (admin && user.admin !== true) {
+    user.admin = true;
+    try { await writeUser(env, user); } catch (_) {}
+  }
+  return admin;
+}
+
+async function isAdminRequest(request, env) {
+  try {
+    const auth = await authUser(request, env);
+    return !!(auth && auth.user && isAdminUser(env, auth.user));
+  } catch (_) {
+    return false;
+  }
+}
+
+function hasAdminToken(request, env) {
+  const adminToken = env && env.ADMIN_TOKEN;
+  const ah = request.headers.get('Authorization') || '';
+  const provided = /^Bearer\s+/i.test(ah) ? ah.replace(/^Bearer\s+/i, '').trim() : '';
+  return !!adminToken && !!provided && provided === adminToken;
+}
+
 function gateEnabled(env) {
   return !!(env && env.TURNSTILE_SITE_KEY && env.TURNSTILE_SECRET);
 }
@@ -153,7 +200,8 @@ export async function claimResources(request, env, body) {
   const newCodes = [];
   const newCodeSet = new Set();
 
-  for (const reqItem of items.slice(0, 200)) {
+  const maxClaimItems = claimUser && claimUser.admin === true ? 2000 : 200;
+  for (const reqItem of items.slice(0, maxClaimItems)) {
     const code = str(reqItem && reqItem.code, 64).toUpperCase();
     const rid =
       reqItem && reqItem.resourceId != null && reqItem.resourceId !== ''
@@ -843,9 +891,10 @@ function newFeedbackRecordId() {
   return Date.now() * 1000 + n;
 }
 
-async function claimCommentScoreSlot(env, item) {
+async function claimCommentScoreSlot(env, item, unlimited) {
   const KV = env && env.LTX_KV;
   if (!KV || !item || !item.authorUid || !item.code) return false;
+  if (unlimited) return true;
   const key = 'comment-score:' + item.authorUid + ':' + commentScoreDay(item.created_at);
   let ledger = await KV.get(key, 'json');
   if (!ledger || typeof ledger !== 'object') ledger = {};
@@ -953,7 +1002,7 @@ async function handleComments(method, url, request, env, body) {
       return { status: 200, data: commentPublic(item, client, accountUid, account) };
     }
     const last = await KV.get('cooldown:' + client);
-    if (last) {
+    if (last && !(account && account.admin === true)) {
       const left = 60000 - (Date.now() - Number(last));
       if (left > 0) return { status: 429, data: { reason: 'cooldown', retryAfter: Math.ceil(left / 1000) } };
     }
@@ -977,7 +1026,7 @@ async function handleComments(method, url, request, env, body) {
     if (account && commentBodyLength(text) >= 15) {
       let claimed = false;
       try {
-        claimed = await claimCommentScoreSlot(env, item);
+        claimed = await claimCommentScoreSlot(env, item, account.admin === true);
         if (claimed) {
           const updated = await adjustCommentAuthorScore(env, account.uid, 1);
           if (updated) {
@@ -996,7 +1045,9 @@ async function handleComments(method, url, request, env, body) {
     }
     await kvPut(KV, 'comment:' + code + ':' + id, JSON.stringify(item));
     await kvPut(KV, 'idx:comment:' + id, 'comment:' + code + ':' + id);
-    await kvPut(KV, 'cooldown:' + client, String(Date.now()), { expirationTtl: 120 });
+    if (!(account && account.admin === true)) {
+      await kvPut(KV, 'cooldown:' + client, String(Date.now()), { expirationTtl: 120 });
+    }
     return { status: 200, data: commentPublic(item, client, accountUid, authorView) };
   }
   if (url.pathname === '/api/comments/like' && method === 'POST') {
@@ -1051,7 +1102,7 @@ async function handleComments(method, url, request, env, body) {
       const newKey = accountKey || clientKey;
       if (liked.indexOf(newKey) !== -1 && scored.indexOf(newKey) === -1) {
         const author = await readUser(env, authorUid);
-        if (author && (await claimCommentScoreSlot(env, item))) {
+        if (author && (await claimCommentScoreSlot(env, item, author.admin === true))) {
           scored.push(newKey);
           const updated = await adjustCommentAuthorScore(env, authorUid, 0.5);
           if (!updated) scored.pop();
@@ -1066,11 +1117,8 @@ async function handleComments(method, url, request, env, body) {
   }
   if (url.pathname === '/api/comments/delete' && method === 'POST') {
     const b = body || {};
-    const adminToken = env && env.ADMIN_TOKEN;
-    const ah = request.headers.get('Authorization') || '';
-    const provided = /^Bearer\s+/i.test(ah) ? ah.replace(/^Bearer\s+/i, '').trim() : '';
-    if (!adminToken || !provided || provided !== adminToken) {
-      return { status: 401, data: { error: '凭证无效（需 Authorization: Bearer <ADMIN_TOKEN>）' } };
+    if (!hasAdminToken(request, env) && !(account && account.admin === true)) {
+      return { status: 401, data: { error: '凭证无效（需管理员账号或 Authorization: Bearer <ADMIN_TOKEN>）' } };
     }
     const id = String(b.id == null ? '' : b.id).trim();
     if (!/^[0-9]{1,20}$/.test(id)) return { status: 400, data: { error: '评论 ID 无效', reason: 'id' } };
@@ -1296,6 +1344,7 @@ async function submissionHashHex(text) {
 }
 
 async function checkSubmissionRateLimit(env, request, user, submitted) {
+  if (user && user.admin === true) return null;
   const KV = env && env.LTX_KV;
   if (!KV) return null;
   const now = Date.now();
@@ -1356,16 +1405,17 @@ async function handleSubmissions(method, url, request, env, body) {
   if (!links.length) {
     return { status: 400, data: { error: '请至少提交一条链接', reason: 'links' } };
   }
-  if (links.length > SUBMISSIONS_MAX_LINES) {
+  const auth = await authUser(request, env);
+  const author = auth && auth.user;
+  const maxLines = author && author.admin === true ? 5000 : SUBMISSIONS_MAX_LINES;
+  if (links.length > maxLines) {
     return {
       status: 400,
-      data: { error: '每次最多提交 ' + SUBMISSIONS_MAX_LINES + ' 条链接', reason: 'tooMany', limit: SUBMISSIONS_MAX_LINES },
+      data: { error: '每次最多提交 ' + maxLines + ' 条链接', reason: 'tooMany', limit: maxLines },
     };
   }
   if (!KV) return { status: 503, data: { error: '提交服务暂不可用', reason: 'storage' } };
 
-  const auth = await authUser(request, env);
-  const author = auth && auth.user;
   const authorUid = author ? String(author.uid || '') : '';
   const authorName = author ? str(author.displayName, 80).trim() : '';
   const client = str(b.client, 128) || 'anon';
@@ -1532,6 +1582,11 @@ async function handleSuggestions(method, url, request, env, body) {
   const KV = env && env.LTX_KV;
   if (url.pathname === '/api/suggestions' && method === 'POST') {
     const b = body || {};
+    let sugAdmin = false;
+    try {
+      const sugAuth = await authUser(request, env);
+      sugAdmin = !!(sugAuth && sugAuth.user && sugAuth.user.admin === true);
+    } catch (_) {}
     if (b.hp != null && String(b.hp).trim() !== '') {
       return { status: 403, data: { error: '当前无法提交反馈', reason: 'blocked' } };
     }
@@ -1552,7 +1607,7 @@ async function handleSuggestions(method, url, request, env, body) {
     const DUP_WINDOW_MS = 10 * 60 * 1000;
     let stateKey = '';
     let pendingState = null;
-    if (KV) {
+    if (KV && !sugAdmin) {
       stateKey = 'sug:state:' + (await sha256b64(clientBucket));
       let state = null;
       try { state = await KV.get(stateKey, 'json'); } catch (_) {}
@@ -2674,6 +2729,7 @@ async function authUser(request, env) {
       if (!alive) return null;
     } catch (_) {}
   }
+  await syncAdminFlag(env, user);
   return { user, sid: claims.s };
 }
 
@@ -2759,6 +2815,7 @@ function authPayload(user) {
     userId: user.uid,
     email: user.email || '',
     displayName: user.displayName || '',
+    isAdmin: user.admin === true,
     hasSyncCode: !!user.hasSyncCode,
     recoveryRotatedAt: Number(user.recoveryRotatedAt) || 0,
     contribution: contributionOf(user, new Date().toISOString().slice(0, 10)),
@@ -2842,6 +2899,8 @@ function quotaTierForScore(score) {
 }
 
 function accountQuotaTier(user) {
+  // Admins are treated as Lv.6 (unlimited daily claims) regardless of score.
+  if (user && user.admin === true) return QUOTA_TIER_LIMITS.length - 1;
   const score = user && user.contribution ? Number(user.contribution.score) || 0 : 0;
   return quotaTierForScore(score);
 }
@@ -2860,6 +2919,7 @@ function collectionCapsForTier(tier) {
 // account's current level limit.  Deletions and metadata updates stay allowed
 // even if an older account already holds more than its current tier allows.
 function syncCollectionCapViolation(user, tier, ops) {
+  if (user && user.admin === true) return null;
   const caps = collectionCapsForTier(tier);
   const counts = { fav_actor: 0, block_actor: 0, expect: 0 };
   const state = new Map();
@@ -2893,6 +2953,7 @@ function syncCollectionCapViolation(user, tier, ops) {
 }
 
 function snapshotCollectionCapViolation(user, tier, snapshot, mode) {
+  if (user && user.admin === true) return null;
   const caps = collectionCapsForTier(tier);
   const snap = snapshot && typeof snapshot === 'object' ? snapshot : {};
   const arrays = [
@@ -3202,6 +3263,7 @@ async function handleAuth(method, url, request, env, body, ctx) {
       data: {
         authenticated: true,
         turnstileSitekey: '',
+        isAdmin: user.admin === true,
         userId: user.uid,
         email: user.email || '',
         displayName: user.displayName || '',
@@ -3236,11 +3298,22 @@ async function handleAuth(method, url, request, env, body, ctx) {
       }
     }
     if (!uid) return { status: 500, data: { error: '注册失败，请重试', reason: 'uid' } };
+    // Bootstrap: on a fresh deployment the very first registered account
+    // becomes admin so the site owner can configure it without any extra
+    // setup. Later accounts only become admin via ADMIN_EMAILS.
+    let isFirstAdmin = adminEmailList(env).has(email);
+    if (!isFirstAdmin) {
+      try {
+        const page = await KV.list({ prefix: 'user:', limit: 1 });
+        if (!page || !Array.isArray(page.keys) || page.keys.length === 0) isFirstAdmin = true;
+      } catch (_) {}
+    }
     const salt = b64u(crypto.getRandomValues(new Uint8Array(16)));
     const hash = await hashPassword(password, ub64u(salt), 100000);
     const now = Date.now();
     const rec = {
       uid, email, displayName: '', salt, pwHash: hash, pwIter: 100000, createdAt: now,
+      admin: isFirstAdmin,
       hasSyncCode: false, syncCodeHash: '', recoveryRotatedAt: 0,
       contribution: { score: 3, submissions: 0, feedback: 0, approvedSubmissions: 0, acceptedFeedback: 0, checkins: 0, lastCheckin: '' },
       cursor: 0, entries: {}, sessions: [], awarded: { email: true },
@@ -3271,6 +3344,7 @@ async function handleAuth(method, url, request, env, body, ctx) {
     } catch (_) {}
     if (!ok) return { status: 401, data: { error: '邮箱或密码错误', reason: 'invalidCredentials' } };
     await backfillNicknameIndex(env, rec);
+    await syncAdminFlag(env, rec);
     const sess = await createSession(env, rec, request, url);
     setCookie(sess.token, 2592000);
     return { status: 200, data: authPayload(rec) };
@@ -3445,6 +3519,7 @@ async function handleAuth(method, url, request, env, body, ctx) {
     const rec = uid ? await readUser(env, uid) : null;
     if (!rec) return { status: 401, data: { error: '恢复码无效', reason: 'invalidSyncCode' } };
     await backfillNicknameIndex(env, rec);
+    await syncAdminFlag(env, rec);
     const sess = await createSession(env, rec, request, url);
     setCookie(sess.token, 2592000);
     return { status: 200, data: Object.assign(authPayload(rec), { mergedIntoCurrent: false }) };
@@ -3494,6 +3569,7 @@ async function handleAuth(method, url, request, env, body, ctx) {
     }
     user.email = email;
     await writeUser(env, user);
+    await syncAdminFlag(env, user);
     if (KV) {
       try {
         await KV.put('email:' + (await sha256b64(email)), user.uid);
@@ -3712,20 +3788,14 @@ async function dispatch(method, url, request, env, body, ctx) {
   }
 
   if (path.indexOf('/api/v2/') === 0) {
-    const adminToken = env && env.ADMIN_TOKEN;
-    const ah = request.headers.get('Authorization') || '';
-    const provided = /^Bearer\s+/i.test(ah) ? ah.replace(/^Bearer\s+/i, '').trim() : '';
-    if (!adminToken || !provided || provided !== adminToken) {
-      return { status: 401, data: { error: '凭证无效（需 Authorization: Bearer <ADMIN_TOKEN>）' } };
+    if (!hasAdminToken(request, env) && !(await isAdminRequest(request, env))) {
+      return { status: 401, data: { error: '凭证无效（需管理员账号或 Authorization: Bearer <ADMIN_TOKEN>）' } };
     }
   }
 
   if (path === '/api/status' && method === 'GET') {
-    const adminToken = env && env.ADMIN_TOKEN;
-    const ah = request.headers.get('Authorization') || '';
-    const provided = /^Bearer\s+/i.test(ah) ? ah.replace(/^Bearer\s+/i, '').trim() : '';
-    if (!adminToken || !provided || provided !== adminToken) {
-      return { status: 401, data: { error: '凭证无效（需 Authorization: Bearer <ADMIN_TOKEN>）' } };
+    if (!hasAdminToken(request, env) && !(await isAdminRequest(request, env))) {
+      return { status: 401, data: { error: '凭证无效（需管理员账号或 Authorization: Bearer <ADMIN_TOKEN>）' } };
     }
     let catalog = null;
     try {
@@ -3747,11 +3817,8 @@ async function dispatch(method, url, request, env, body, ctx) {
   }
 
   if ((path === '/api/health' || path === '/api/version') && method === 'GET') {
-    const adminToken = env && env.ADMIN_TOKEN;
-    const ah = request.headers.get('Authorization') || '';
-    const provided = /^Bearer\s+/i.test(ah) ? ah.replace(/^Bearer\s+/i, '').trim() : '';
-    if (!adminToken || !provided || provided !== adminToken) {
-      return { status: 401, data: { error: '凭证无效（需 Authorization: Bearer <ADMIN_TOKEN>）' } };
+    if (!hasAdminToken(request, env) && !(await isAdminRequest(request, env))) {
+      return { status: 401, data: { error: '凭证无效（需管理员账号或 Authorization: Bearer <ADMIN_TOKEN>）' } };
     }
     if (path === '/api/health') {
       return { status: 200, data: { ok: true, status: 'ok', data: { backend: 'pages-functions' } } };
@@ -3848,9 +3915,9 @@ export async function onRequest(context) {
     });
   }
 
-  // Gate check for everything else.
+  // Gate check for everything else. Admins bypass the human verification gate.
   if (gateEnabled(env) && !isVerified(request) && path.startsWith('/api/')) {
-    return gateBlocked(env);
+    if (!(await isAdminRequest(request, env))) return gateBlocked(env);
   }
 
   // Encrypted transport for all remaining /api/* endpoints.

@@ -138,8 +138,38 @@ function authMakeRecovery() {
   return s.replace(/(.{4})(?=.)/g, '$1-');
 }
 
-function authPublicUser(u) {
-  return { email: u.email, created_at: u.created_at || null };
+function legacyAdminEmails(env) {
+  const raw = env && (env.ADMIN_EMAILS || env.ADMIN_EMAIL) ? String(env.ADMIN_EMAILS || env.ADMIN_EMAIL) : '';
+  const out = new Set();
+  for (const part of raw.split(/[\s,;]+/)) {
+    const e = part.trim().toLowerCase();
+    if (e) out.add(e);
+  }
+  return out;
+}
+
+function legacyIsAdmin(env, u) {
+  if (!u || typeof u !== 'object') return false;
+  if (u.admin === true) return true;
+  const email = String(u.email || '').trim().toLowerCase();
+  return !!email && legacyAdminEmails(env).has(email);
+}
+
+function authPublicUser(u, env) {
+  return { email: u.email, created_at: u.created_at || null, isAdmin: legacyIsAdmin(env, u) };
+}
+
+async function legacyAdminByRequest(request, env, KV) {
+  try {
+    const sid = authCookie(request, AUTH_SID);
+    if (!sid || !KV) return false;
+    const sess = await KV.get('auth:sess:' + sid, 'json');
+    if (!sess || !sess.email || Number(sess.exp) <= Date.now()) return false;
+    const u = await KV.get('auth:user:' + sess.email, 'json');
+    return legacyIsAdmin(env, u);
+  } catch (_) {
+    return false;
+  }
 }
 
 async function authSession(KV, email) {
@@ -163,7 +193,7 @@ async function authRoute(path, method, request, env, KV, url) {
       return json({ ok: true, data: { user: null } });
     }
     const u = await KV.get('auth:user:' + sess.email, 'json');
-    return json({ ok: true, data: { user: u ? authPublicUser(u) : null } });
+    return json({ ok: true, data: { user: u ? authPublicUser(u, env) : null } });
   }
 
   if (path === '/api/auth/register' && method === 'POST') {
@@ -180,18 +210,26 @@ async function authRoute(path, method, request, env, KV, url) {
     const recovery = authMakeRecovery();
     const recCode = authNormRecovery(recovery);
     const recHash = await authShaB64('ltx-recovery-v1:' + recCode);
+    let isFirstAdmin = legacyAdminEmails(env).has(email);
+    if (!isFirstAdmin) {
+      try {
+        const page = await KV.list({ prefix: 'auth:user:', limit: 1 });
+        if (!page || !Array.isArray(page.keys) || page.keys.length === 0) isFirstAdmin = true;
+      } catch (_) {}
+    }
     const user = {
       email,
       salt: authB64uFromBytes(salt),
       hash: authB64uFromBytes(hash),
       iters: AUTH_ITERS,
       created_at: new Date().toISOString(),
+      admin: isFirstAdmin,
       recovery_hash: recHash,
     };
     await KV.put('auth:user:' + email, JSON.stringify(user));
     await KV.put('auth:rec:' + recHash, email);
     const token = await authSession(KV, email);
-    return authWithCookie({ ok: true, data: { user: authPublicUser(user), recovery } }, 200, setSid(token));
+    return authWithCookie({ ok: true, data: { user: authPublicUser(user, env), recovery } }, 200, setSid(token));
   }
 
   if (path === '/api/auth/login' && method === 'POST') {
@@ -207,8 +245,12 @@ async function authRoute(path, method, request, env, KV, url) {
     let diff = got.length === want.length ? 0 : 1;
     for (let i = 0; i < Math.min(got.length, want.length); i++) diff |= got[i] ^ want[i];
     if (diff !== 0) return err('邮箱或密码错误', 401);
+    if (legacyAdminEmails(env).has(email) && u.admin !== true) {
+      u.admin = true;
+      await KV.put('auth:user:' + email, JSON.stringify(u));
+    }
     const token = await authSession(KV, email);
-    return authWithCookie({ ok: true, data: { user: authPublicUser(u) } }, 200, setSid(token));
+    return authWithCookie({ ok: true, data: { user: authPublicUser(u, env) } }, 200, setSid(token));
   }
 
   if (path === '/api/auth/recover' && method === 'POST') {
@@ -220,8 +262,12 @@ async function authRoute(path, method, request, env, KV, url) {
     if (!email) return err('恢复码无效', 400);
     const u = await KV.get('auth:user:' + email, 'json');
     if (!u) return err('账号不存在', 404);
+    if (legacyAdminEmails(env).has(email) && u.admin !== true) {
+      u.admin = true;
+      await KV.put('auth:user:' + email, JSON.stringify(u));
+    }
     const token = await authSession(KV, email);
-    return authWithCookie({ ok: true, data: { user: authPublicUser(u) } }, 200, setSid(token));
+    return authWithCookie({ ok: true, data: { user: authPublicUser(u, env) } }, 200, setSid(token));
   }
 
   if (path === '/api/auth/logout' && method === 'POST') {
@@ -302,8 +348,9 @@ export async function onRequest(context) {
       const client = str(b.client, 128) || 'anon';
       if (!code || !body) return err('missing code or body');
 
+      const isAdmin = await legacyAdminByRequest(request, env, KV);
       const cdKey = 'cooldown:' + client;
-      const last = await KV.get(cdKey);
+      const last = isAdmin ? null : await KV.get(cdKey);
       if (last) {
         const left = 60000 - (Date.now() - Number(last));
         if (left > 0) {
@@ -321,7 +368,7 @@ export async function onRequest(context) {
       };
       await KV.put('comment:' + code + ':' + id, JSON.stringify(item));
       await KV.put('idx:comment:' + id, 'comment:' + code + ':' + id);
-      await KV.put(cdKey, String(Date.now()), { expirationTtl: 120 });
+      if (!isAdmin) await KV.put(cdKey, String(Date.now()), { expirationTtl: 120 });
       return json({ ok: true, data: { item: Object.assign({}, item, { liked: false, mine: true }) } });
     }
 
@@ -355,7 +402,7 @@ export async function onRequest(context) {
       if (!fullKey) return err('gone', 404);
       const item = await KV.get(fullKey, 'json');
       if (!item) return err('gone', 404);
-      if (item.client !== client) return err('forbidden', 401);
+      if (item.client !== client && !(await legacyAdminByRequest(request, env, KV))) return err('forbidden', 401);
       await KV.delete(fullKey);
       await KV.delete(idxKey);
       return json({ ok: true, data: { deleted: true, id: item.id } });
