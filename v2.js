@@ -499,7 +499,7 @@
         var span = row.querySelector('small.script span');
         if (!span) return;
         var d = window.v2readDownload ? window.v2readDownload() : null;
-        var names = { mark: '标记为已下载', '115': '115 云下载', aria2: 'aria2', qbit: 'qBittorrent', bitcomet: 'BitComet', thunder: '迅雷', cd2: 'CloudDrive2' };
+        var names = { mark: '标记为已下载', '115': '115 云下载', p115mgr: 'P115Manager 本地 API', aria2: 'aria2', qbit: 'qBittorrent', bitcomet: 'BitComet', thunder: '迅雷', cd2: 'CloudDrive2' };
         span.textContent = (d && d.chosen) ? ('已设置：' + (names[d.method] || d.method)) : '未设置下载方式';
       } catch (err) {}
     }
@@ -1118,9 +1118,10 @@
     bitcomet: { url: 'http://127.0.0.1:8080', username: 'admin', password: '', dir: '' },
     thunder: {},
     cd2: { url: 'http://localhost:19798', token: '', username: '', password: '', dir: '' },
+    p115mgr: { url: 'http://127.0.0.1:11590', actress: '' },
     askResourceOnDownload: true, downloadSubtitle: false
   };
-  var METHODS = [['mark', '标记（仅本地记录）'], ['115', '115 云下载'], ['aria2', 'aria2'], ['qbit', 'qBittorrent'], ['bitcomet', 'BitComet'], ['thunder', '迅雷'], ['cd2', 'CloudDrive2']];
+  var METHODS = [['mark', '标记（仅本地记录）'], ['115', '115 云下载'], ['p115mgr', 'P115Manager 本地 API'], ['aria2', 'aria2'], ['qbit', 'qBittorrent'], ['bitcomet', 'BitComet'], ['thunder', '迅雷'], ['cd2', 'CloudDrive2']];
   function es(v) {
     return String(v == null ? '' : v).replace(/[&<>"']/g, function (c) {
       return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
@@ -1141,6 +1142,7 @@
       bitcomet: Object.assign({}, DL_DEF.bitcomet, (e.bitcomet && typeof e.bitcomet === 'object') ? e.bitcomet : {}),
       thunder: Object.assign({}, DL_DEF.thunder, (e.thunder && typeof e.thunder === 'object') ? e.thunder : {}),
       cd2: Object.assign({}, DL_DEF.cd2, (e.cd2 && typeof e.cd2 === 'object') ? e.cd2 : {}),
+      p115mgr: Object.assign({}, DL_DEF.p115mgr, (e.p115mgr && typeof e.p115mgr === 'object') ? e.p115mgr : {}),
       askResourceOnDownload: typeof e.askResourceOnDownload === 'boolean' ? e.askResourceOnDownload : DL_DEF.askResourceOnDownload,
       downloadSubtitle: typeof e.downloadSubtitle === 'boolean' ? e.downloadSubtitle : DL_DEF.downloadSubtitle
     };
@@ -1233,7 +1235,7 @@
   }
   function addPreflight(s) {
     var version = userscriptVersion();
-    if (s.method === 'mark' || (s.method === '115' && version === 0)) return '';
+    if (s.method === 'mark' || s.method === 'p115mgr' || (s.method === '115' && version === 0)) return '';
     if (version === 0) return '未检测到油猴脚本，请先在下载设置里安装/更新';
     if (s.method === 'cd2' && version < 5) return 'CloudDrive2 需要更新到最新版油猴脚本';
     return '';
@@ -1241,6 +1243,7 @@
   function targetFor(method, s) {
     if (method === 'mark') return { type: 'mark' };
     if (method === '115') return { type: '115', dir: String(s.dir115 || '').trim() };
+    if (method === 'p115mgr') return { type: 'p115mgr', url: s.p115mgr.url, actress: s.p115mgr.actress };
     if (method === 'aria2') return { type: 'aria2', rpc: s.aria2.rpc, secret: s.aria2.secret, dir: s.aria2.dir };
     if (method === 'qbit') return { type: 'qbit', url: s.qbit.url, username: s.qbit.username, password: s.qbit.password, dir: s.qbit.dir, category: s.qbit.category };
     if (method === 'bitcomet') return { type: 'bitcomet', url: s.bitcomet.url, username: s.bitcomet.username, password: s.bitcomet.password, dir: s.bitcomet.dir };
@@ -1356,6 +1359,49 @@
     });
     document.body.appendChild(wrap);
   }
+  function p115Base(s) {
+    var u = String((s && s.p115mgr && s.p115mgr.url) || '').trim().replace(/\/+$/, '');
+    if (!u) u = 'http://127.0.0.1:11590';
+    if (!/^https?:\/\//i.test(u)) u = 'http://' + u;
+    return u;
+  }
+  function p115Actress(it, s) {
+    var arr = (it && Array.isArray(it.actors)) ? it.actors : [];
+    for (var i = 0; i < arr.length; i++) { var a = String(arr[i] == null ? '' : arr[i]).trim(); if (a) return a; }
+    return String((s && s.p115mgr && s.p115mgr.actress) || '').trim();
+  }
+  function p115Request(path, opts, timeout) {
+    return new Promise(function (resolve) {
+      var ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      var timer = ctl ? setTimeout(function () { try { ctl.abort(); } catch (e) {} }, timeout || 15000) : null;
+      var o = Object.assign({ cache: 'no-store' }, opts || {});
+      if (ctl) o.signal = ctl.signal;
+      fetch(p115Base(window.v2readDownload()) + path, o).then(function (r) {
+        return r.text().then(function (t) {
+          if (timer) clearTimeout(timer);
+          var j = null; try { j = JSON.parse(t); } catch (e) {}
+          resolve({ status: r.status, data: j, ok: !!(r.ok && j && j.ok) });
+        });
+      }).catch(function (e) {
+        if (timer) clearTimeout(timer);
+        var aborted = e && e.name === 'AbortError';
+        resolve({ status: 0, data: null, ok: false, msg: aborted ? '连接 P115Manager 超时（请确认程序已启动）' : '无法连接 P115Manager（请确认程序已启动并已登录 115，端口是否变化）' });
+      });
+    });
+  }
+  function p115Add(it, links, s) {
+    var actress = p115Actress(it, s);
+    if (!actress) return Promise.resolve({ ok: false, msg: '影片没有演员信息，请先在下载设置填写默认演员' });
+    return p115Request('/api/download', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: links.join('\n'), actress: actress })
+    }, 120000).then(function (res) {
+      if (res.ok) return { ok: true, msg: res.data.msg || ('已提交到 ' + (res.data.path || ('女优/' + actress))) };
+      var d = res.data || {};
+      return { ok: false, msg: res.msg || d.error || d.msg || ('HTTP ' + res.status) };
+    });
+  }
   function doAddItem(it, link, btn) {
     var s = readDownload();
     var method = s.method || '115';
@@ -1370,7 +1416,7 @@
       return;
     }
     var version = userscriptVersion();
-    if (version === 0) {
+    if (version === 0 && method !== 'p115mgr') {
       if (method === '115') {
         copyText(link);
         try { window.open('https://115.com/?tab=offline&mode=wangpan', '_blank', 'noopener'); } catch (e) {}
@@ -1387,6 +1433,24 @@
     if (btn && btn.dataset.busy === '1') return;
     var old = btn ? btn.textContent : '';
     if (btn) { btn.dataset.busy = '1'; btn.disabled = true; btn.textContent = '添加中…'; }
+    if (method === 'p115mgr') {
+      p115Add(it, [link], s).then(function (res) {
+        if (btn) { btn.disabled = false; delete btn.dataset.busy; }
+        if (res && res.ok) {
+          historyAdd(it, method, true, res.msg || '');
+          if (btn) { btn.textContent = '✓ 已添加'; btn.classList.add('abtn'); }
+          if (window.toast) toast(it.code + ' 已添加' + (res.msg ? ('（' + res.msg + '）') : ''));
+          removeFavs([it]);
+          if (window.__v2apply && (window.v2readPrefs && window.v2readPrefs().hideDownloaded)) window.__v2apply();
+        } else {
+          var msg = (res && res.msg) || '未知错误';
+          historyAdd(it, method, false, msg);
+          if (btn) btn.textContent = old || '＋ 添加到下载';
+          if (window.toast) toast(it.code + ' 添加失败：' + msg);
+        }
+      });
+      return;
+    }
     window.v2sendUserRequest('ltx115:add', { urls: [link], target: targetFor(method, s), subtitle: subtitleFor(it, s, method) }, 32000).then(function (res) {
       if (btn) { btn.disabled = false; delete btn.dataset.busy; }
       if (res && res.ok) {
@@ -1506,6 +1570,44 @@
       var missingN = usable.length - got.length;
       var partial = missingN ? ('；' + (missingN + ' 部未领取' + (res.error ? '：' + res.error : ''))) : '';
       var urls = got.map(function (it) { return byCode[String(it.code || '').toUpperCase()].link; });
+      if (method === 'p115mgr') {
+        var groups = {}, order = [], noActor = [];
+        got.forEach(function (it) {
+          var ac = p115Actress(it, s);
+          if (!ac) { noActor.push(it.code); return; }
+          if (!groups[ac]) { groups[ac] = { actress: ac, items: [], links: [] }; order.push(ac); }
+          groups[ac].items.push(it);
+          groups[ac].links.push(byCode[String(it.code || '').toUpperCase()].link);
+        });
+        if (!order.length) { if (window.toast) toast('所选作品没有演员信息，请先在下载设置填写默认演员'); return; }
+        if (window.toast) toast('正在提交 ' + got.length + ' 部到 P115Manager…');
+        var okN = 0, failMsgs = [];
+        var chain = Promise.resolve();
+        order.forEach(function (ac) {
+          chain = chain.then(function () {
+            var g = groups[ac];
+            return p115Add(g.items[0], g.links, s).then(function (r) {
+              if (r && r.ok) {
+                okN += g.items.length;
+                g.items.forEach(function (it) { historyAdd(it, method, true, r.msg || ''); });
+                removeFavs(g.items);
+              } else {
+                var msg = (r && r.msg) || '未知错误';
+                g.items.forEach(function (it) { historyAdd(it, method, false, msg); });
+                failMsgs.push(ac + '：' + msg);
+              }
+            });
+          });
+        });
+        chain.then(function () {
+          if (okN && window.__v2apply && (window.v2readPrefs && window.v2readPrefs().hideDownloaded)) window.__v2apply();
+          var extra = [];
+          if (noActor.length) extra.push(noActor.join('、') + ' 缺少演员');
+          if (failMsgs.length) extra.push(failMsgs.join('；'));
+          if (window.toast) toast('已提交 ' + okN + ' 部到 P115Manager' + (extra.length ? ('；' + extra.join('；')) : '') + partial);
+        });
+        return;
+      }
       if (version === 0) {
         if (method === '115') {
           copyText(urls.join('\n'));
@@ -1641,11 +1743,11 @@
     var opts = METHODS.map(function (x) { return '<option value="' + x[0] + '"' + (x[0] === d.method ? ' selected' : '') + '>' + x[1] + '</option>'; }).join('');
     var h = '<div class="v2dl-box"><div class="v2dl-h"><h2>下载设置</h2><button class="v2dl-x" type="button" aria-label="关闭" onclick="v2dlClose()">×</button></div>' +
       (guideMode ? '<div class="v2dl-guide" id="v2dlGuide"><b>请先设置下载方式</b><span>选择一种下载方式，勾选下方「设为默认下载方式」并保存；之后点「添加到下载」就会直接使用它。</span></div>' : '') +
-      '<div class="v2dl-status">油猴脚本：<b class="' + (st[1] ? '' : 'off') + '">' + st[0] + '</b><span class="v2dl-spacer"></span>' +
+      '<div class="v2dl-status" id="v2dlScriptStatus">油猴脚本：<b class="' + (st[1] ? '' : 'off') + '">' + st[0] + '</b><span class="v2dl-spacer"></span>' +
       '<a class="v2dl-link" href="/ltx-115.user.js" download="ltx-115.user.js">下载脚本</a>' +
       '<button class="v2dl-link" type="button" onclick="v2dlCopyScript()">复制脚本代码</button>' +
       '<button class="v2dl-link" type="button" onclick="v2openDlHistory(event)">下载记录 →</button></div>' +
-      '<p class="v2dl-note">受浏览器跨域限制，需由油猴脚本本地转发，链接不经过第三方。登录 115.com 后刷新本页，上方显示「已启用油猴脚本」即配置成功；首次发送若弹出跨域授权，请选「总是允许」。</p>' +
+      '<p class="v2dl-note" id="v2dlScriptNote">受浏览器跨域限制，需由油猴脚本本地转发，链接不经过第三方。登录 115.com 后刷新本页，上方显示「已启用油猴脚本」即配置成功；首次发送若弹出跨域授权，请选「总是允许」。</p>' +
       '<label class="v2dl-f">下载方式<select id="v2dlMethod" onchange="v2dlMethodChange()">' + opts + '</select></label>' +
       '<div class="v2dl-group" data-m="mark"><p class="v2dl-note">仅在本地标记为已下载，不发起下载任务；双击「已添加」可取消标记。</p></div>' +
       '<div class="v2dl-group" data-m="115"><label class="v2dl-f">保存目录 ID（选填）<input id="v2dlDir115" placeholder="打开 115 文件夹，填地址栏 cid= 后的数字" value="' + es(d.dir115) + '"><span class="v2dl-hint">通过当前浏览器已登录的 115 账号离线下载（支持 ed2k / 磁力）</span></label></div>' +
@@ -1670,6 +1772,10 @@
         '<label class="v2dl-f">API 令牌（推荐，选填）<input id="v2dlCd2Token" type="password" value="' + es(d.cd2.token) + '"><span class="v2dl-hint">需含离线下载权限（自动建目录/下字幕还需目录与文件写入权限）；留空则用账号密码。</span></label>' +
         '<div class="v2dl-row2"><label class="v2dl-f">用户名（未填令牌时）<input id="v2dlCd2User" value="' + es(d.cd2.username) + '"></label><label class="v2dl-f">密码（未填令牌时）<input id="v2dlCd2Pass" type="password" value="' + es(d.cd2.password) + '"></label></div>' +
         '<p class="v2dl-note">通过 CloudDrive2 离线下载到已挂载云盘（需要最新版油猴脚本）。</p></div>' +
+      '<div class="v2dl-group" data-m="p115mgr">' +
+        '<label class="v2dl-f">API 地址<input id="v2dlP115Url" placeholder="http://127.0.0.1:11590" value="' + es(d.p115mgr.url) + '"><span class="v2dl-hint">P115Manager 主窗口标题「API :端口」即实际端口（默认 11590）</span></label>' +
+        '<label class="v2dl-f">默认演员（影片无演员时使用）<input id="v2dlP115Actress" placeholder="如：三上悠亚" value="' + es(d.p115mgr.actress) + '"><span class="v2dl-hint">优先使用影片第一位演员作为目录名；没有演员信息时才用这里的默认值</span></label>' +
+        '<p class="v2dl-note">通过本机 P115Manager 的 POST /api/download 提交离线任务，自动保存到网盘「女优/&lt;演员&gt;」目录；需先启动 P115Manager 并登录 115。</p></div>' +
       '<div class="v2dl-checks">' +
         '<label><input type="checkbox" id="v2dlSetDefault"' + (d.chosen ? ' checked' : '') + '> 设为默认下载方式 <small>' + (d.chosen ? '已设为默认，点「添加到下载」直接使用此方式' : '当前未设置默认方式，点「添加到下载」会先打开本设置') + '</small></label>' +
         '<label><input type="checkbox" id="v2dlAskResource"' + (d.askResourceOnDownload ? ' checked' : '') + '> 多资源下载前弹出选择 <small>影片有多个资源时，点击「添加到下载」先弹窗选择版本</small></label>' +
@@ -1690,6 +1796,8 @@
   window.v2dlMethodChange = function () {
     var el = document.getElementById('v2dlMethod'); if (!el) return;
     document.querySelectorAll('.v2dl-group').forEach(function (g) { g.classList.toggle('on', g.dataset.m === el.value); });
+    var hideScript = el.value === 'p115mgr';
+    ['v2dlScriptStatus', 'v2dlScriptNote'].forEach(function (id) { var n = document.getElementById(id); if (n) n.style.display = hideScript ? 'none' : ''; });
     var tm = document.getElementById('v2dlTestMsg'); if (tm) { tm.textContent = ''; tm.className = 'v2dl-testmsg'; }
   };
   function formSettings() {
@@ -1700,6 +1808,7 @@
     if (document.getElementById('v2dlQbitUrl')) d.qbit = { url: val('v2dlQbitUrl'), username: val('v2dlQbitUser'), password: val('v2dlQbitPass'), dir: val('v2dlQbitDir'), category: val('v2dlQbitCat') };
     if (document.getElementById('v2dlBcUrl')) d.bitcomet = { url: val('v2dlBcUrl'), username: val('v2dlBcUser'), password: val('v2dlBcPass'), dir: val('v2dlBcDir') };
     if (document.getElementById('v2dlCd2Url')) d.cd2 = { url: val('v2dlCd2Url'), dir: val('v2dlCd2Dir'), token: val('v2dlCd2Token'), username: val('v2dlCd2User'), password: val('v2dlCd2Pass') };
+    if (document.getElementById('v2dlP115Url')) d.p115mgr = { url: val('v2dlP115Url'), actress: val('v2dlP115Actress') };
     if (document.getElementById('v2dlAskResource')) d.askResourceOnDownload = chk('v2dlAskResource');
     if (document.getElementById('v2dlDlSub')) d.downloadSubtitle = chk('v2dlDlSub');
     d.method = method; d.chosen = chk('v2dlSetDefault');
@@ -1719,6 +1828,14 @@
     var d = formSettings();
     if (d.method === 'mark') { show('仅标记为已下载，无需测试连接', true); return; }
     if (d.method === 'thunder') { show('迅雷由本机协议唤起，无需测试连接', true); return; }
+    if (d.method === 'p115mgr') {
+      show('连接中…', true);
+      p115Request('/api/ping', { method: 'GET' }, 5000).then(function (r) {
+        if (r && r.ok) show('已连接：P115Manager ' + ((r.data && r.data.version) || ''), true);
+        else show('连接失败：' + ((r && (r.msg || (r.data && r.data.error))) || '未知错误'), false);
+      });
+      return;
+    }
     var v = userscriptVersion();
     if (v === 0) { show('未检测到油猴脚本，请先安装并刷新页面', false); return; }
     if (d.method === 'cd2' && v < 5) { show('CloudDrive2 需要最新版油猴脚本（当前 v' + v + '）', false); return; }
@@ -1746,7 +1863,7 @@
     var arr = [];
     try { arr = JSON.parse(localStorage.getItem('ltx.dlHistory') || '[]') || []; } catch (e) {}
     if (!Array.isArray(arr)) arr = [];
-    var viaName = { '115': '115', aria2: 'aria2', qbit: 'qBittorrent', bitcomet: 'BitComet', thunder: '迅雷', mark: '标记', cd2: 'CloudDrive2', copy: '复制链接' };
+    var viaName = { '115': '115', p115mgr: 'P115Manager', aria2: 'aria2', qbit: 'qBittorrent', bitcomet: 'BitComet', thunder: '迅雷', mark: '标记', cd2: 'CloudDrive2', copy: '复制链接' };
     var rows = '';
     arr.slice(0, 200).forEach(function (x) {
       var date = ''; try { date = new Date(x.at).toLocaleString('zh-CN', { hour12: false }); } catch (e) {}
